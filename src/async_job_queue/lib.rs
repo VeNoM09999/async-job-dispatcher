@@ -1,18 +1,74 @@
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::{
+    sync::{Arc, atomic::AtomicUsize},
+    time::Duration,
+};
 
-use crate::Job;
-use tokio::sync::mpsc;
+use crate::JobError;
+use tokio::sync::mpsc::{self};
 
 // Basic Job Queue
 enum JobStatus {
     Completed,
     Failed,
+    Timedout,
 }
 
-struct Worker;
+struct TimeoutManager;
+
+impl TimeoutManager {
+    async fn start(duration_time: u64) {
+        tokio::time::sleep(Duration::from_secs(duration_time)).await;
+        println!("Job Timed out!");
+    }
+}
+struct RetryManager {
+    retry_times: usize,
+}
+
+impl RetryManager {
+    async fn start<F, Fut>(job: F, max_retries: usize, sender: &mpsc::Sender<JobStatus>)
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+    {
+        let mut retry_times = 0;
+        while retry_times <= max_retries {
+            let result = job();
+            let option_res = tokio::select! {
+                job_res = result => Some(job_res),
+                _ = TimeoutManager::start(10) => None
+            };
+            match option_res {
+                Some(res) => match res {
+                    Ok(_) => {
+                        let _ = sender.send(JobStatus::Completed).await;
+                    }
+                    Err(_) => {
+                        let _ = sender.send(JobStatus::Failed).await;
+                    }
+                },
+                None => {
+                    let _ = sender.send(JobStatus::Timedout).await;
+                    retry_times += 1;
+                }
+            }
+        }
+    }
+}
+
+struct Worker {
+    retry_manager: RetryManager,
+}
 
 impl Worker {
-    async fn run(mut recv: mpsc::Receiver<Job>, metrics_sender: Option<mpsc::Sender<JobStatus>>) {
+    async fn run<F, Fut>(
+        &self,
+        mut recv: mpsc::Receiver<F>,
+        metrics_sender: Option<mpsc::Sender<JobStatus>>,
+    ) where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+    {
         loop {
             let job = tokio::select! {
                   job = recv.recv() => job,
@@ -25,16 +81,8 @@ impl Worker {
                     break;
                 }
                 Some(j) => {
-                    let result = j.await;
                     if let Some(ref sender) = metrics_sender {
-                        match result {
-                            Err(e) => {
-                                let _ = sender.send(JobStatus::Failed).await;
-                            }
-                            Ok(()) => {
-                                let _ = sender.send(JobStatus::Completed).await;
-                            }
-                        }
+                        RetryManager::start(j, 22, sender).await
                     }
                 }
             }
@@ -59,13 +107,21 @@ impl MetricsManager {
     }
 }
 
-pub struct Dispatcher {
-    sender: mpsc::Sender<Job>,
+pub struct Dispatcher<F, Fut>
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+{
+    sender: mpsc::Sender<F>,
     metrics: Arc<MetricsManager>,
 }
 
-impl Dispatcher {
-    pub async fn dispatch(&self, func: Job) {
+impl<F, Fut> Dispatcher<F, Fut>
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+{
+    pub async fn dispatch(&self, func: F) {
         let _ = self.sender.send(func).await;
     }
 
@@ -114,8 +170,12 @@ impl DispatcherBuilder {
         self
     }
 
-    pub fn build(self) -> Dispatcher {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(self.queue_capacity);
+    pub fn build<F, Fut>(self) -> Dispatcher<F, Fut>
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<F>(self.queue_capacity);
         let metrics_manager = Arc::new(MetricsManager {
             enabled: self.metrics,
             job_failed: AtomicUsize::new(0),
@@ -134,6 +194,7 @@ impl DispatcherBuilder {
                         JobStatus::Failed => {
                             cloned_manager.failed();
                         }
+                        JobStatus::Timedout => {}
                     }
                 }
             });
@@ -145,11 +206,17 @@ impl DispatcherBuilder {
         let mut worker_senders = Vec::with_capacity(self.worker_pool_size);
 
         for _ in 0..self.worker_pool_size {
-            let (worker_tx, worker_rx) = mpsc::channel::<Job>(100);
+            let (worker_tx, worker_rx) = mpsc::channel::<F>(100);
             worker_senders.push(worker_tx);
             let cloned_metrics_sender = metrics_sender.clone();
 
-            tokio::task::spawn(async { Worker::run(worker_rx, cloned_metrics_sender).await });
+            tokio::task::spawn(async {
+                let worker = Worker {
+                    retry_manager: RetryManager { retry_times: 2 },
+                };
+
+                worker.run(worker_rx, cloned_metrics_sender).await
+            });
         }
 
         tokio::task::spawn(async move {
@@ -174,3 +241,6 @@ impl DispatcherBuilder {
         }
     }
 }
+
+// TODO : Timeouts
+// TODO : Retry
